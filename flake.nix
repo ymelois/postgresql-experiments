@@ -7,8 +7,8 @@
 
   outputs =
     {
-      self,
       nixpkgs,
+      ...
     }:
     let
       system = "x86_64-linux";
@@ -42,27 +42,91 @@
       };
 
       checks.${system}.default = pkgs.testers.runNixOSTest {
-        name = "boot-postgresql";
+        name = "postgresql-dump-restore";
 
-        nodes.machine1 = { config, ... }: {
-          environment.systemPackages = [
-            self.packages.${system}.postgresql
-          ];
-          users.users."postgres" = {
-            isNormalUser = true;
+        defaults =
+          { config, ... }:
+          {
+            environment.systemPackages = [ postgresql ];
+            system.stateVersion = config.system.nixos.release;
           };
-          system.stateVersion = config.system.nixos.release;
+
+        nodes = let
+          database = {
+            networking.firewall.allowedTCPPorts = [ 5432 ];
+            users.groups.postgres = { };
+            users.users.postgres = {
+              isSystemUser = true;
+              group = "postgres";
+            };
+          };
+        in {
+          source = database;
+          target = database;
+          control = { config, nodes, ... }: {
+            networking.nftables.enable = true;
+            networking.nftables.tables.pgbench = {
+              family = "ip";
+              content = ''
+                chain output {
+                  type nat hook output priority dstnat; policy accept;
+                  ip daddr ${config.networking.primaryIPAddress} tcp dport 5432 dnat to ${nodes.source.networking.primaryIPAddress}
+                }
+              '';
+            };
+          };
         };
 
-        testScript = ''
-          machine1.wait_for_unit("default.target")
+        testScript = { nodes, ... }: ''
+          start_all()
+          for machine in (source, target):
+              machine.wait_for_unit("multi-user.target")
+              machine.succeed("install -d -o postgres -g postgres /var/lib/postgresql")
+              machine.succeed("runuser -u postgres -- initdb -D /var/lib/postgresql")
+              machine.succeed("echo 'host all all samenet trust' >> /var/lib/postgresql/pg_hba.conf")
+              machine.succeed("runuser -u postgres -- pg_ctl -D /var/lib/postgresql -l /var/lib/postgresql/server.log -o '-h 0.0.0.0' start")
+              machine.succeed("runuser -u postgres -- createuser workload")
+              machine.succeed("runuser -u postgres -- createdb benchmark")
 
-          machine1.succeed("mkdir -p /usr/local/pgsql/data")
-          machine1.succeed("chown postgres /usr/local/pgsql/data")
-          machine1.succeed("su - postgres --command 'initdb -D /usr/local/pgsql/data'")
-          machine1.succeed("su - postgres --command 'pg_ctl -D /usr/local/pgsql/data -l logfile start'")
-          machine1.succeed("su - postgres --command 'createdb test'")
-          print(machine1.succeed("""su - postgres --command 'psql test --command "SELECT version();"'"""))
+          control.wait_for_unit("nftables.service")
+          control.succeed("pgbench --initialize --host=source --username=postgres benchmark")
+          control.succeed("""
+              psql --host=source --username=postgres --dbname=benchmark -c '
+                  GRANT SELECT, INSERT, UPDATE
+                  ON ALL TABLES IN SCHEMA public
+                  TO workload;
+              '
+          """)
+          print(control.succeed(r"""
+              set -euo pipefail
+              pgbench --host=${nodes.control.networking.primaryIPAddress} --username=workload --no-vacuum --connect --rate=100 --time=3600 --continue-on-error --progress=1 benchmark &
+              pgbench_pid=$!
+              sleep 3
+
+              cutover_start_ms=$(date +%s%3N)
+              # Drain active writes before revoking the first UPDATE in the default transaction.
+              psql --host=source --username=postgres --dbname=benchmark -c '
+                  BEGIN;
+                  LOCK TABLE pgbench_accounts IN SHARE MODE;
+                  REVOKE UPDATE ON pgbench_accounts FROM workload;
+                  COMMIT;
+              '
+              pg_dump --host=source --username=postgres --format=custom benchmark | pg_restore --host=target --username=postgres --dbname=benchmark
+
+              psql --host=target --username=postgres --dbname=benchmark -c '
+                  GRANT UPDATE
+                  ON pgbench_accounts
+                  TO workload;
+              '
+              nft 'flush chain ip pgbench output; add rule ip pgbench output ip daddr ${nodes.control.networking.primaryIPAddress} tcp dport 5432 dnat to ${nodes.target.networking.primaryIPAddress}'
+              cutover_end_ms=$(date +%s%3N)
+              printf 'Cutover took %d ms\n' "$((cutover_end_ms - cutover_start_ms))"
+              sleep 3
+
+              # A timed pgbench run handles SIGALRM and prints its normal summary.
+              kill -ALRM "$pgbench_pid"
+              wait "$pgbench_pid"
+          """))
         '';
       };
 
