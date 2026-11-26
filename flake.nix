@@ -18,11 +18,15 @@
           (final: prev: {
             ccacheWrapper = prev.ccacheWrapper.override {
               extraConfig = ''
-                export CCACHE_DIR=/var/cache/ccache
-                export CCACHE_MAXSIZE=20GiB
-                export CCACHE_COMPRESS=1
-                export CCACHE_UMASK=007
-                export CCACHE_SLOPPINESS=random_seed
+                if [ -w /var/cache/ccache ]; then
+                  export CCACHE_DIR=/var/cache/ccache
+                  export CCACHE_MAXSIZE=20GiB
+                  export CCACHE_COMPRESS=1
+                  export CCACHE_UMASK=007
+                  export CCACHE_SLOPPINESS=random_seed
+                else
+                  export CCACHE_DISABLE=1
+                fi
               '';
             };
           })
