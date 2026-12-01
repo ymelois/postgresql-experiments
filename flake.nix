@@ -272,6 +272,109 @@
               """))
             '';
         };
+
+        physical-replication = pkgs.testers.runNixOSTest {
+          name = "postgresql-physical-replication";
+
+          defaults =
+            { config, ... }:
+            {
+              environment.systemPackages = [ postgresql ];
+              system.stateVersion = config.system.nixos.release;
+            };
+
+          nodes =
+            let
+              database = {
+                networking.firewall.allowedTCPPorts = [ 5432 ];
+                users.groups.postgres = { };
+                users.users.postgres = {
+                  isSystemUser = true;
+                  group = "postgres";
+                };
+              };
+            in
+            {
+              source = database;
+              target = database;
+              control =
+                { config, nodes, ... }:
+                {
+                  networking.nftables.enable = true;
+                  networking.nftables.tables.pgbench = {
+                    family = "ip";
+                    content = ''
+                      chain output {
+                        type nat hook output priority dstnat; policy accept;
+                        ip daddr ${config.networking.primaryIPAddress} tcp dport 5432 dnat to ${nodes.source.networking.primaryIPAddress}
+                      }
+                    '';
+                  };
+                };
+            };
+
+          testScript =
+            { nodes, ... }:
+            ''
+              start_all()
+              for machine in (source, target):
+                  machine.wait_for_unit("multi-user.target")
+                  machine.succeed("install -d -m 0700 -o postgres -g postgres /var/lib/postgresql")
+
+              source.succeed("runuser -u postgres -- initdb -D /var/lib/postgresql")
+              source.succeed("echo 'host all all samenet trust' >> /var/lib/postgresql/pg_hba.conf")
+              source.succeed("echo 'host replication postgres samenet trust' >> /var/lib/postgresql/pg_hba.conf")
+              source.succeed("runuser -u postgres -- pg_ctl -D /var/lib/postgresql -l /tmp/postgresql.log -o '-h 0.0.0.0' start")
+              source.succeed("runuser -u postgres -- createuser workload")
+              source.succeed("runuser -u postgres -- createdb benchmark")
+
+              control.wait_for_unit("nftables.service")
+              control.succeed("pgbench --initialize --host=source --username=postgres benchmark")
+              control.succeed("""
+                  psql --host=source --username=postgres --dbname=benchmark -c '
+                      GRANT SELECT, INSERT, UPDATE
+                      ON ALL TABLES IN SCHEMA public
+                      TO workload;
+                  '
+              """)
+              # Keep pgbench running while the test driver starts the standby on target.
+              control.succeed("systemd-run --unit=pgbench --service-type=exec --property=KillSignal=SIGALRM ${postgresql}/bin/pgbench --host=${nodes.control.networking.primaryIPAddress} --username=workload --no-vacuum --connect --rate=100 --time=3600 --continue-on-error --progress=1 benchmark")
+              control.succeed("sleep 3")
+              target.succeed("runuser -u postgres -- pg_basebackup --host=source --username=postgres --pgdata=/var/lib/postgresql --checkpoint=fast --write-recovery-conf")
+              target.succeed("runuser -u postgres -- pg_ctl -D /var/lib/postgresql -l /tmp/postgresql.log -o '-h 0.0.0.0' start || { cat /tmp/postgresql.log >&2; exit 1; }")
+
+              print(control.succeed(r"""
+                  set -euo pipefail
+                  source_lsn=$(psql --host=source --username=postgres --dbname=benchmark -Atc 'SELECT pg_current_wal_insert_lsn();')
+                  psql --host=target --username=postgres --dbname=benchmark -c "WAIT FOR LSN '$source_lsn' WITH (TIMEOUT '30s');"
+
+                  cutover_start_ms=$(date +%s%3N)
+                  # Drain active writes before revoking the first UPDATE in the default transaction.
+                  psql --host=source --username=postgres --dbname=benchmark -c '
+                      BEGIN;
+                      LOCK TABLE pgbench_accounts IN SHARE MODE;
+                      REVOKE UPDATE ON pgbench_accounts FROM workload;
+                      COMMIT;
+                  '
+                  source_lsn=$(psql --host=source --username=postgres --dbname=benchmark -Atc 'SELECT pg_current_wal_insert_lsn();')
+                  psql --host=target --username=postgres --dbname=benchmark -c "WAIT FOR LSN '$source_lsn' WITH (TIMEOUT '30s');"
+                  test "$(psql --host=target --username=postgres --dbname=benchmark -Atc 'SELECT pg_promote();')" = t
+
+                  psql --host=target --username=postgres --dbname=benchmark -c '
+                      GRANT UPDATE
+                      ON pgbench_accounts
+                      TO workload;
+                  '
+                  nft 'flush chain ip pgbench output; add rule ip pgbench output ip daddr ${nodes.control.networking.primaryIPAddress} tcp dport 5432 dnat to ${nodes.target.networking.primaryIPAddress}'
+                  cutover_end_ms=$(date +%s%3N)
+                  printf 'Cutover took %d ms\n' "$((cutover_end_ms - cutover_start_ms))"
+                  sleep 3
+              """))
+              control.succeed("systemctl is-active --quiet pgbench")
+              control.succeed("systemctl stop pgbench")
+              print(control.succeed("journalctl --unit=pgbench --no-pager --output=cat"))
+            '';
+        };
       };
 
       devShells.${system}.default = pkgs.mkShell {
